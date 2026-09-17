@@ -1,0 +1,12 @@
+def respond_to_unknown():
+    print()
+    print("I didn't understand that command.")
+    print()
+    print("Try:")
+    print("  check my pc")
+    print("  check my ram")
+    print("  check cpu")
+    print("  check storage")
+    print("  check network")
+    print("  show running processes")
+    print("  open task manager")

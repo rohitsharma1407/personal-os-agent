@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "devices": {
+    "phone": {
+      "connected": false,
+      "status": "offline",
+      "devices": [],
+      "error": "No phone connected via adb."
+    }
+  },
+  "tasks": [
+    {
+      "timestamp": "2026-09-17T16:04:01.527476",
+      "device": "phone",
+      "instruction": "Open Chrome on phone",
+      "success": false,
+      "verified": false,
+      "message": "No phone connected via adb."
+    }
+  ]
+}
