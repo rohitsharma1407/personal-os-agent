@@ -35,6 +35,11 @@ if not _audit_log.handlers:
     )
     _handler.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
     _audit_log.addHandler(_handler)
+    try:
+        if os.name == "posix":
+            os.chmod(_handler.baseFilename, 0o600)
+    except OSError:
+        pass
     _audit_log.setLevel(logging.INFO)
 
 

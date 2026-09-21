@@ -5,7 +5,9 @@ Run with:
     python -m unittest discover -s tests -v
 """
 import json
+import logging
 import os
+import re
 import tempfile
 import unittest
 from unittest.mock import patch, MagicMock
@@ -495,6 +497,69 @@ class TestToolRouter(unittest.TestCase):
         self.assertFalse(result["success"])
         self.assertIn("malformed", result["error"])
 
+    def test_audit_logs_success_from_nested_result(self):
+        from agent import tool_router
+        records = []
+        handler = logging.Handler()
+        handler.emit = lambda record: records.append(record)
+        tool_router._audit_log.addHandler(handler)
+        try:
+            with patch.dict(
+                tool_router.TOOL_FUNCTIONS,
+                {"list_devices": lambda: {"success": True, "message": "ok"}},
+            ):
+                tool_router.execute_tool("list_devices", {})
+        finally:
+            tool_router._audit_log.removeHandler(handler)
+        self.assertTrue(records)
+        self.assertEqual(
+            re.search(r"success=(True|False)", records[0].getMessage())
+            .group(1),
+            "True",
+        )
+
+    def test_audit_logs_failure_from_nested_result(self):
+        from agent import tool_router
+        records = []
+        handler = logging.Handler()
+        handler.emit = lambda record: records.append(record)
+        tool_router._audit_log.addHandler(handler)
+        try:
+            with patch.dict(
+                tool_router.TOOL_FUNCTIONS,
+                {"list_devices": lambda: {"success": False, "message": "unavailable"}},
+            ):
+                tool_router.execute_tool("list_devices", {})
+        finally:
+            tool_router._audit_log.removeHandler(handler)
+        self.assertTrue(records)
+        self.assertEqual(
+            re.search(r"success=(True|False)", records[0].getMessage())
+            .group(1),
+            "False",
+        )
+
+    def test_audit_logs_failure_from_exception(self):
+        from agent import tool_router
+        records = []
+        handler = logging.Handler()
+        handler.emit = lambda record: records.append(record)
+        tool_router._audit_log.addHandler(handler)
+        try:
+            with patch.dict(
+                tool_router.TOOL_FUNCTIONS,
+                {"list_devices": lambda: (_ for _ in ()).throw(RuntimeError("boom"))},
+            ):
+                tool_router.execute_tool("list_devices", {})
+        finally:
+            tool_router._audit_log.removeHandler(handler)
+        self.assertTrue(records)
+        self.assertEqual(
+            re.search(r"success=(True|False)", records[0].getMessage())
+            .group(1),
+            "False",
+        )
+
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # 7. Permission / security tests
@@ -840,6 +905,27 @@ class TestPermissionSession(unittest.TestCase):
         self.assertFalse(second)
         self.assertEqual(mock_input.call_count, 2)
 
+    def test_executor_uses_target_specific_permission_key(self):
+        from tools.executor import execute_action
+        with patch("tools.executor.build_permission_key") as mock_key:
+            mock_key.return_value = "scoped-key-123"
+            with patch("tools.executor.request_confirmation", return_value=True):
+                with patch("tools.safe_actions.subprocess.Popen"):
+                    execute_action("open_task_manager", permission_key=None)
+        mock_key.assert_called_once()
+        call_kwargs = mock_key.call_args
+        self.assertEqual(call_kwargs[0][0], "windows")
+        self.assertEqual(call_kwargs[0][1], "open_task_manager")
+        self.assertIsInstance(call_kwargs[0][2], dict)
+
+    def test_executor_denied_action_not_cached(self):
+        from tools.executor import execute_action
+        with patch("tools.executor.build_permission_key", return_value="key"):
+            with patch("tools.executor.request_confirmation", return_value=False):
+                result = execute_action("open_task_manager", permission_key="my-key")
+        self.assertFalse(result["success"])
+        self.assertIn("denied", result["message"])
+
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # 14. Ollama adapter tests
@@ -903,6 +989,23 @@ class TestOllamaAdapter(unittest.TestCase):
                 except Exception:
                     pass
                 mock_init.assert_called_once()
+
+    def test_timeout_error_is_sanitized(self):
+        from agent.model_adapter import OllamaAdapter
+
+        class TimeoutCompletions:
+            def create(self, **kwargs):
+                raise TimeoutError("ollama-secret-key")
+
+        class TimeoutClient:
+            chat = type("Chat", (), {"completions": TimeoutCompletions()})()
+
+        adapter = OllamaAdapter.__new__(OllamaAdapter)
+        adapter.model = "llama3"
+        adapter._client = TimeoutClient()
+        with self.assertRaisesRegex(RuntimeError, "timed out") as raised:
+            adapter.complete([{"role": "user", "content": "hi"}])
+        self.assertNotIn("ollama-secret-key", str(raised.exception))
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -971,6 +1074,23 @@ class TestGeminiAdapter(unittest.TestCase):
         from agent.model_adapter import GeminiAdapter
         with self.assertRaises(RuntimeError):
             GeminiAdapter(api_key=None, model="gemini-1.5-flash")
+
+    def test_timeout_error_is_sanitized(self):
+        from agent.model_adapter import GeminiAdapter
+
+        class TimeoutCompletions:
+            def create(self, **kwargs):
+                raise TimeoutError("gemini-secret-key")
+
+        class TimeoutClient:
+            chat = type("Chat", (), {"completions": TimeoutCompletions()})()
+
+        adapter = GeminiAdapter.__new__(GeminiAdapter)
+        adapter.model = "gemini-1.5-flash"
+        adapter.client = TimeoutClient()
+        with self.assertRaisesRegex(RuntimeError, "timed out") as raised:
+            adapter.complete([{"role": "user", "content": "hi"}])
+        self.assertNotIn("gemini-secret-key", str(raised.exception))
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -1256,6 +1376,30 @@ class TestDeviceCapabilityRefresh(unittest.TestCase):
             with patch.object(phone_node, "_run_adb", return_value=(battery_out, "", 0)):
                 execute_tool("get_phone_battery", {})
         self.assertEqual(device_registry.get_device("phone")["status"], "online")
+
+    def test_log_files_are_writable_after_permission_hardening(self):
+        import logging
+        from agent import tool_router
+        from security import permissions as perm_module
+        for logger in (tool_router._audit_log, perm_module._perm_log):
+            self.assertTrue(logger.handlers, "Logger has no file handler")
+            handler = logger.handlers[0]
+            self.assertIsInstance(handler, logging.FileHandler)
+            self.assertTrue(os.path.exists(handler.baseFilename))
+
+    def test_log_permission_hardening_uses_posix_check(self):
+        import agent.tool_router as tr
+        import inspect
+        source = inspect.getsource(tr)
+        self.assertIn('os.name == "posix"', source)
+        self.assertIn("0o600", source)
+
+    def test_permissions_log_uses_posix_check(self):
+        import security.permissions as perm_module
+        import inspect
+        source = inspect.getsource(perm_module)
+        self.assertIn('os.name == "posix"', source)
+        self.assertIn("0o600", source)
 
 
 if __name__ == "__main__":

@@ -11,6 +11,11 @@ if not _perm_log.handlers:
     _h = logging.FileHandler(os.path.join(_LOG_DIR, "permissions.log"), encoding="utf-8")
     _h.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
     _perm_log.addHandler(_h)
+    try:
+        if os.name == "posix":
+            os.chmod(_h.baseFilename, 0o600)
+    except OSError:
+        pass
     _perm_log.setLevel(logging.INFO)
 
 # When True, auto-denies all confirmations (for tests / non-interactive environments).
